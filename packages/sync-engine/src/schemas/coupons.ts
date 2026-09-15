@@ -15,6 +15,8 @@ export const couponSchema: EntitySchema = {
     'redeem_by',
     'amount_off',
     'percent_off',
+    'currency_options',
+    'applies_to',
     'times_redeemed',
     'max_redemptions',
     'duration_in_months',

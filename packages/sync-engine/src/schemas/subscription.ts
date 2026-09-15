@@ -23,7 +23,7 @@ export const subscriptionSchema: EntitySchema = {
     'days_until_due',
     'default_source',
     'default_tax_rates',
-    'discount',
+    'discounts',
     'ended_at',
     'livemode',
     'next_pending_invoice_item_invoice',

@@ -47,6 +47,7 @@ export type StripeSyncServerConfig = {
 
   port: number
   disableMigrations: boolean
+  exitAfterMigrations: boolean
   sslConnectionOptions?: ConnectionOptions
 }
 
@@ -69,6 +70,7 @@ export function getConfig(): StripeSyncServerConfig {
       .map((it) => it.trim())
       .filter((it) => it.length > 0) as Array<RevalidateEntity>,
     disableMigrations: getConfigFromEnv('DISABLE_MIGRATIONS', 'false') === 'true',
+    exitAfterMigrations: getConfigFromEnv('EXIT_AFTER_MIGRATIONS', 'false') === 'true',
     sslConnectionOptions: sslConnnectionOptionsFromEnv(),
   }
 }

@@ -6,6 +6,7 @@ export const priceSchema: EntitySchema = {
     'object',
     'active',
     'currency',
+    'currency_options',
     'metadata',
     'nickname',
     'recurring',

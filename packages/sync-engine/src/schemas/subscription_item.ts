@@ -8,6 +8,7 @@ export const subscriptionItemSchema: EntitySchema = {
     'created',
     'deleted',
     'metadata',
+    'discounts',
     'quantity',
     'price',
     'subscription',

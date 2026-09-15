@@ -38,3 +38,5 @@ COPY --from=build /app/packages/sync-engine/dist /app/packages/sync-engine/dist
 
 ENV NODE_ENV=production
 CMD ["node", "packages/fastify-app/dist/src/server.js"]
+
+EXPOSE 8080

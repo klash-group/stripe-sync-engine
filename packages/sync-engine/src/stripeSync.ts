@@ -18,6 +18,7 @@ import { taxIdSchema } from './schemas/tax_id'
 import { subscriptionItemSchema } from './schemas/subscription_item'
 import { subscriptionScheduleSchema } from './schemas/subscription_schedules'
 import { subscriptionSchema } from './schemas/subscription'
+import { couponSchema } from './schemas/coupons'
 import {
   StripeSyncConfig,
   Sync,
@@ -34,7 +35,6 @@ import { activeEntitlementSchema } from './schemas/active_entitlement'
 import { featureSchema } from './schemas/feature'
 import { invoicePaymentSchema } from './schemas/invoice_payment'
 import type { PoolConfig } from 'pg'
-import { couponSchema } from './schemas/coupons'
 
 function getUniqueIds<T>(entries: T[], key: string): string[] {
   const set = new Set(
@@ -166,7 +166,9 @@ export class StripeSync {
       case 'coupon.deleted': {
         const { entity: coupon, refetched } = await this.fetchOrUseWebhookData(
           event.data.object as Stripe.Coupon,
-          (id) => this.stripe.coupons.retrieve(id)
+          (id) => {
+            return this.stripe.coupons.retrieve(id, { expand: ['currency_options', 'applies_to'] })
+          }
         )
 
         this.config.logger?.info(
@@ -180,7 +182,7 @@ export class StripeSync {
       case 'customer.updated': {
         const { entity: customer, refetched } = await this.fetchOrUseWebhookData(
           event.data.object as Stripe.Customer | Stripe.DeletedCustomer,
-          (id) => this.stripe.customers.retrieve(id),
+          (id) => this.stripe.customers.retrieve(id, { expand: ['discount'] }),
           (customer) => customer.deleted === true
         )
 
@@ -191,8 +193,46 @@ export class StripeSync {
         await this.upsertCustomers([customer], this.getSyncTimestamp(event, refetched))
         break
       }
-      case 'customer.discount.created':
       case 'customer.discount.deleted':
+        const { entity: discount, refetched } = await this.fetchOrUseWebhookData(
+          event.data.object as Stripe.Discount,
+          async (_) => event.data.object as Stripe.Discount
+        )
+        // only capture customer subscriptions
+        if (
+          discount.subscription ||
+          discount.subscription_item ||
+          discount.invoice ||
+          discount.invoice_item
+        ) {
+          break
+        }
+
+        this.config.logger?.info(
+          `Received webhook ${event.id}: ${event.type} for discount ${discount.id}`
+        )
+
+        let customerId = ''
+        if (typeof discount.customer == 'string') {
+          customerId = discount.customer
+        } else if (discount.customer) {
+          customerId = discount.customer.id
+        }
+
+        await this.fetchAndUpsert(
+          () =>
+            this.stripe.subscriptions.list({
+              customer: customerId,
+              limit: 100,
+              expand: ['data.discounts'],
+            }),
+          (items) => this.upsertSubscriptions(items, false)
+        )
+
+        await this.deleteCustomerDiscount(discount, this.getSyncTimestamp(event, refetched))
+
+        break
+      case 'customer.discount.created':
       case 'customer.discount.updated': {
         const { entity: discount, refetched } = await this.fetchOrUseWebhookData(
           event.data.object as Stripe.Discount,
@@ -202,6 +242,15 @@ export class StripeSync {
         this.config.logger?.info(
           `Received webhook ${event.id}: ${event.type} for discount ${discount.id}`
         )
+        // only capture customer subscriptions
+        if (
+          discount.subscription ||
+          discount.subscription_item ||
+          discount.invoice ||
+          discount.invoice_item
+        ) {
+          break
+        }
 
         await this.updateCustomerDiscount(discount, this.getSyncTimestamp(event, refetched))
 
@@ -217,7 +266,10 @@ export class StripeSync {
       case 'customer.subscription.updated': {
         const { entity: subscription, refetched } = await this.fetchOrUseWebhookData(
           event.data.object as Stripe.Subscription,
-          (id) => this.stripe.subscriptions.retrieve(id),
+          (id) =>
+            this.stripe.subscriptions.retrieve(id, {
+              expand: ['discounts', 'items.data.discounts'],
+            }),
           (subscription) =>
             subscription.status === 'canceled' || subscription.status === 'incomplete_expired'
         )
@@ -321,7 +373,7 @@ export class StripeSync {
         try {
           const { entity: price, refetched } = await this.fetchOrUseWebhookData(
             event.data.object as Stripe.Price,
-            (id) => this.stripe.prices.retrieve(id)
+            (id) => this.stripe.prices.retrieve(id, { expand: ['currency_options'] })
           )
 
           this.config.logger?.info(
@@ -645,12 +697,16 @@ export class StripeSync {
     } else if (stripeId.startsWith('in_')) {
       return this.stripe.invoices.retrieve(stripeId).then((it) => this.upsertInvoices([it]))
     } else if (stripeId.startsWith('price_')) {
-      return this.stripe.prices.retrieve(stripeId).then((it) => this.upsertPrices([it]))
+      return this.stripe.prices
+        .retrieve(stripeId, { expand: ['currency_options'] })
+        .then((it) => this.upsertPrices([it]))
     } else if (stripeId.startsWith('prod_')) {
       return this.stripe.products.retrieve(stripeId).then((it) => this.upsertProducts([it]))
     } else if (stripeId.startsWith('sub_')) {
       return this.stripe.subscriptions
-        .retrieve(stripeId)
+        .retrieve(stripeId, {
+          expand: ['discounts', 'items.data.discounts'],
+        })
         .then((it) => this.upsertSubscriptions([it]))
     } else if (stripeId.startsWith('seti_')) {
       return this.stripe.setupIntents.retrieve(stripeId).then((it) => this.upsertSetupIntents([it]))
@@ -697,6 +753,7 @@ export class StripeSync {
     const { object } = params ?? {}
     let products,
       prices,
+      coupons,
       customers,
       checkoutSessions,
       subscriptions,
@@ -717,6 +774,7 @@ export class StripeSync {
       case 'all':
         products = await this.syncProducts(params)
         prices = await this.syncPrices(params)
+        coupons = await this.syncCoupons(params)
         plans = await this.syncPlans(params)
         customers = await this.syncCustomers(params)
         subscriptions = await this.syncSubscriptions(params)
@@ -744,6 +802,9 @@ export class StripeSync {
         break
       case 'product':
         products = await this.syncProducts(params)
+        break
+      case 'coupon':
+        coupons = await this.syncCoupons(params)
         break
       case 'subscription':
         subscriptions = await this.syncSubscriptions(params)
@@ -791,6 +852,7 @@ export class StripeSync {
     return {
       products,
       prices,
+      coupons,
       customers,
       checkoutSessions,
       subscriptions,
@@ -824,12 +886,27 @@ export class StripeSync {
   async syncPrices(syncParams?: SyncBackfillParams): Promise<Sync> {
     this.config.logger?.info('Syncing prices')
 
-    const params: Stripe.PriceListParams = { limit: 100 }
+    const params: Stripe.PriceListParams = { limit: 100, expand: ['data.currency_options'] }
     if (syncParams?.created) params.created = syncParams?.created
 
     return this.fetchAndUpsert(
       () => this.stripe.prices.list(params),
       (prices) => this.upsertPrices(prices, syncParams?.backfillRelatedEntities)
+    )
+  }
+
+  async syncCoupons(syncParams?: SyncBackfillParams): Promise<Sync> {
+    this.config.logger?.info('Syncing coupons')
+
+    const params: Stripe.CouponListParams = {
+      limit: 100,
+      expand: ['data.currency_options', 'data.applies_to'],
+    }
+    if (syncParams?.created) params.created = syncParams?.created
+
+    return this.fetchAndUpsert(
+      () => this.stripe.coupons.list(params),
+      (coupons) => this.upsertCoupons(coupons)
     )
   }
 
@@ -848,7 +925,7 @@ export class StripeSync {
   async syncCustomers(syncParams?: SyncBackfillParams): Promise<Sync> {
     this.config.logger?.info('Syncing customers')
 
-    const params: Stripe.CustomerListParams = { limit: 100 }
+    const params: Stripe.CustomerListParams = { limit: 100, expand: ['discount'] }
     if (syncParams?.created) params.created = syncParams.created
 
     return this.fetchAndUpsert(
@@ -861,7 +938,11 @@ export class StripeSync {
   async syncSubscriptions(syncParams?: SyncBackfillParams): Promise<Sync> {
     this.config.logger?.info('Syncing subscriptions')
 
-    const params: Stripe.SubscriptionListParams = { status: 'all', limit: 100 }
+    const params: Stripe.SubscriptionListParams = {
+      status: 'all',
+      limit: 100,
+      expand: ['data.discounts', 'data.items.data.discounts'],
+    }
     if (syncParams?.created) params.created = syncParams.created
 
     return this.fetchAndUpsert(
@@ -1280,7 +1361,7 @@ export class StripeSync {
       })
   }
 
-  async updateCustomerDiscount(
+  async deleteCustomerDiscount(
     discount: Stripe.Discount,
     syncTimestamp?: string
   ): Promise<Stripe.Discount> {
@@ -1296,7 +1377,28 @@ export class StripeSync {
     }
     const customer = query.rows[0] as Stripe.Customer
 
-    customer.discount = discount
+    customer.discount = null
+
+    await this.upsertCustomers([customer], syncTimestamp)
+
+    return discount
+  }
+
+  async updateCustomerDiscount(
+    discount: Stripe.Discount,
+    syncTimestamp?: string
+  ): Promise<Stripe.Discount> {
+    const query = await this.postgresClient.query(
+      `SELECT * 
+       FROM "${this.config.schema}"."customers" 
+       WHERE deleted IS NOT TRUE AND id = $1::text`,
+      [discount.customer?.toString() ?? '']
+    )
+
+    if (query.rows.length === 0) {
+      return discount
+    }
+    const customer = query.rows[0] as Stripe.Customer
 
     await this.upsertCustomers([customer], syncTimestamp)
 
@@ -1367,9 +1469,9 @@ export class StripeSync {
 
   backfillPrices = async (priceIds: string[]) => {
     const missingIds = await this.postgresClient.findMissingEntries('prices', priceIds)
-    await this.fetchMissingEntities(missingIds, (id) => this.stripe.prices.retrieve(id)).then(
-      (entries) => this.upsertPrices(entries)
-    )
+    await this.fetchMissingEntities(missingIds, (id) =>
+      this.stripe.prices.retrieve(id, { expand: ['currency_options'] })
+    ).then((entries) => this.upsertPrices(entries))
   }
 
   async upsertInvoicePayments(
@@ -1685,7 +1787,11 @@ export class StripeSync {
     }
 
     await this.expandEntity(subscriptions, 'items', (id) =>
-      this.stripe.subscriptionItems.list({ subscription: id, limit: 100 })
+      this.stripe.subscriptionItems.list({
+        subscription: id,
+        limit: 100,
+        expand: ['data.discounts'],
+      })
     )
 
     // Run it
@@ -1787,7 +1893,9 @@ export class StripeSync {
     )
 
     await this.fetchMissingEntities(missingSubscriptionIds, (id) =>
-      this.stripe.subscriptions.retrieve(id)
+      this.stripe.subscriptions.retrieve(id, {
+        expand: ['discounts', 'items.data.discounts'],
+      })
     ).then((subscriptions) => this.upsertSubscriptions(subscriptions))
   }
 

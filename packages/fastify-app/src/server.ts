@@ -22,6 +22,16 @@ const main = async () => {
       logger: logger,
       ssl: config.sslConnectionOptions,
     })
+    if (config.exitAfterMigrations) {
+      process.exit(0)
+    }
+  } else {
+    if (config.exitAfterMigrations) {
+      logger.error(
+        'invalid configuration. EXIT_AFTER_MIGRATIONS can not be TRUE without setting DISABLE_MIGRATIONS to FALSE'
+      )
+      process.exit(1)
+    }
   }
 
   // Start the server

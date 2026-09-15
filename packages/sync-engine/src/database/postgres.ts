@@ -119,6 +119,20 @@ export class PostgresClient {
     return missingIds
   }
 
+  async findIdsByCustomerId(table: string, customerId: string): Promise<string[]> {
+    if (!customerId) return []
+
+    const prepared = sql(`
+    select id from "${this.config.schema}"."${table}"
+    where customer=any(:customerId::text[]);
+    `)({ customerId })
+
+    const { rows } = await this.query(prepared.text, prepared.values)
+    const ids = rows.map((it) => it.id)
+
+    return ids
+  }
+
   /**
    * Returns an (yesql formatted) upsert function based on the key/vals of an object.
    * eg,
