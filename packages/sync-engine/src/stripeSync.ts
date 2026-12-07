@@ -925,7 +925,7 @@ export class StripeSync {
   async syncCustomers(syncParams?: SyncBackfillParams): Promise<Sync> {
     this.config.logger?.info('Syncing customers')
 
-    const params: Stripe.CustomerListParams = { limit: 100, expand: ['discount'] }
+    const params: Stripe.CustomerListParams = { limit: 100, expand: ['data.discount'] }
     if (syncParams?.created) params.created = syncParams.created
 
     return this.fetchAndUpsert(
