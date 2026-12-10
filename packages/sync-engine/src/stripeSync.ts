@@ -1388,17 +1388,34 @@ export class StripeSync {
     discount: Stripe.Discount,
     syncTimestamp?: string
   ): Promise<Stripe.Discount> {
+    const customerId =
+      typeof discount.customer === 'string' ? discount.customer : discount.customer?.id
+    if (!customerId) {
+      return discount
+    }
+
+    // Writing the discount event's data with its (older) event timestamp would be rejected by
+    // timestamp protection whenever the customer row was already written by a refetch. When
+    // customers are revalidated, refetch the customer (discount is not returned by default).
+    if (this.shouldRefetchEntity({ object: 'customer' })) {
+      const customer = await this.stripe.customers.retrieve(customerId, { expand: ['discount'] })
+      await this.upsertCustomers([customer], new Date().toISOString())
+      return discount
+    }
+
     const query = await this.postgresClient.query(
-      `SELECT * 
-       FROM "${this.config.schema}"."customers" 
+      `SELECT *
+       FROM "${this.config.schema}"."customers"
        WHERE deleted IS NOT TRUE AND id = $1::text`,
-      [discount.customer?.toString() ?? '']
+      [customerId]
     )
 
     if (query.rows.length === 0) {
       return discount
     }
     const customer = query.rows[0] as Stripe.Customer
+
+    customer.discount = discount
 
     await this.upsertCustomers([customer], syncTimestamp)
 
