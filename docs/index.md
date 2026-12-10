@@ -72,6 +72,8 @@ This project synchronizes your Stripe account to a PostgreSQL database. It can b
 - [x] `invoice.will_be_due` 🟢
 - [x] `invoice.voided` 🟢
 - [x] `invoice_payment.paid` 🟢
+- [x] `invoiceitem.created` 🟢
+- [x] `invoiceitem.deleted` 🟢
 - [ ] `issuing_authorization.request`
 - [ ] `issuing_card.created`
 - [ ] `issuing_cardholder.created`

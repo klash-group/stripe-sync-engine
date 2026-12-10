@@ -34,6 +34,7 @@ import { refundSchema } from './schemas/refund'
 import { activeEntitlementSchema } from './schemas/active_entitlement'
 import { featureSchema } from './schemas/feature'
 import { invoicePaymentSchema } from './schemas/invoice_payment'
+import { invoiceItemSchema } from './schemas/invoice_item'
 import type { PoolConfig } from 'pg'
 
 function getUniqueIds<T>(entries: T[], key: string): string[] {
@@ -252,6 +253,12 @@ export class StripeSync {
           break
         }
 
+        const coupon = discount.source?.coupon
+        const couponId = typeof coupon === 'string' ? coupon : coupon?.id
+        if (couponId) {
+          await this.backfillCoupons([couponId])
+        }
+
         await this.updateCustomerDiscount(discount, this.getSyncTimestamp(event, refetched))
 
         break
@@ -307,6 +314,42 @@ export class StripeSync {
         )
 
         await this.deleteTaxId(taxId.id)
+        break
+      }
+      case 'invoiceitem.created': {
+        try {
+          const { entity: invoiceItem, refetched } = await this.fetchOrUseWebhookData(
+            event.data.object as Stripe.InvoiceItem,
+            (id) => this.stripe.invoiceItems.retrieve(id)
+          )
+
+          this.config.logger?.info(
+            `Received webhook ${event.id}: ${event.type} for invoice item ${invoiceItem.id}`
+          )
+
+          await this.upsertInvoiceItems(
+            [invoiceItem],
+            undefined,
+            this.getSyncTimestamp(event, refetched)
+          )
+        } catch (err) {
+          // The invoice item may have been deleted before a revalidation refetch
+          if (err instanceof Stripe.errors.StripeAPIError && err.code === 'resource_missing') {
+            await this.deleteInvoiceItem(event.data.object.id)
+          } else {
+            throw err
+          }
+        }
+        break
+      }
+      case 'invoiceitem.deleted': {
+        const invoiceItem = event.data.object as Stripe.InvoiceItem
+
+        this.config.logger?.info(
+          `Received webhook ${event.id}: ${event.type} for invoice item ${invoiceItem.id}`
+        )
+
+        await this.deleteInvoiceItem(invoiceItem.id)
         break
       }
       case 'invoice.created':
@@ -734,6 +777,8 @@ export class StripeSync {
       return this.stripe.reviews.retrieve(stripeId).then((it) => this.upsertReviews([it]))
     } else if (stripeId.startsWith('re_')) {
       return this.stripe.refunds.retrieve(stripeId).then((it) => this.upsertRefunds([it]))
+    } else if (stripeId.startsWith('ii_')) {
+      return this.stripe.invoiceItems.retrieve(stripeId).then((it) => this.upsertInvoiceItems([it]))
     } else if (stripeId.startsWith('inpay_')) {
       return this.stripe.invoicePayments
         .retrieve(stripeId)
@@ -759,6 +804,7 @@ export class StripeSync {
       subscriptions,
       subscriptionSchedules,
       invoices,
+      invoiceItems,
       setupIntents,
       paymentMethods,
       disputes,
@@ -780,6 +826,7 @@ export class StripeSync {
         subscriptions = await this.syncSubscriptions(params)
         subscriptionSchedules = await this.syncSubscriptionSchedules(params)
         invoices = await this.syncInvoices(params)
+        invoiceItems = await this.syncInvoiceItems(params)
         charges = await this.syncCharges(params)
         setupIntents = await this.syncSetupIntents(params)
         paymentMethods = await this.syncPaymentMethods(params)
@@ -796,6 +843,9 @@ export class StripeSync {
         break
       case 'invoice':
         invoices = await this.syncInvoices(params)
+        break
+      case 'invoice_item':
+        invoiceItems = await this.syncInvoiceItems(params)
         break
       case 'price':
         prices = await this.syncPrices(params)
@@ -858,6 +908,7 @@ export class StripeSync {
       subscriptions,
       subscriptionSchedules,
       invoices,
+      invoiceItems,
       setupIntents,
       paymentMethods,
       disputes,
@@ -972,6 +1023,18 @@ export class StripeSync {
     return this.fetchAndUpsert(
       () => this.stripe.invoices.list(params),
       (items) => this.upsertInvoices(items, syncParams?.backfillRelatedEntities)
+    )
+  }
+
+  async syncInvoiceItems(syncParams?: SyncBackfillParams): Promise<Sync> {
+    this.config.logger?.info('Syncing invoice items')
+
+    const params: Stripe.InvoiceItemListParams = { limit: 100 }
+    if (syncParams?.created) params.created = syncParams.created
+
+    return this.fetchAndUpsert(
+      () => this.stripe.invoiceItems.list(params),
+      (items) => this.upsertInvoiceItems(items, syncParams?.backfillRelatedEntities)
     )
   }
 
@@ -1361,6 +1424,19 @@ export class StripeSync {
       })
   }
 
+  async backfillCoupons(couponIds: string[]) {
+    const missingIds = await this.postgresClient.findMissingEntries('coupons', couponIds)
+
+    await this.fetchMissingEntities(missingIds, (id) =>
+      this.stripe.coupons.retrieve(id, { expand: ['currency_options', 'applies_to'] })
+    )
+      .then((coupons) => this.upsertCoupons(coupons))
+      .catch((err) => {
+        this.config.logger?.error(err, 'Failed to backfill coupons')
+        throw err
+      })
+  }
+
   async deleteCustomerDiscount(
     discount: Stripe.Discount,
     syncTimestamp?: string
@@ -1482,6 +1558,60 @@ export class StripeSync {
     await this.fetchMissingEntities(missingIds, (id) => this.stripe.invoices.retrieve(id)).then(
       (entries) => this.upsertInvoices(entries)
     )
+  }
+
+  async upsertInvoiceItems(
+    invoiceItems: Stripe.InvoiceItem[],
+    backfillRelatedEntities?: boolean,
+    syncTimestamp?: string
+  ): Promise<Stripe.InvoiceItem[]> {
+    const toId = (value: unknown): string | null => {
+      if (typeof value === 'string') return value
+      if (value && typeof value === 'object' && 'id' in value) return String(value.id)
+      return null
+    }
+
+    const rows = invoiceItems.map((invoiceItem) => {
+      // Newer API versions moved price/subscription references into `pricing` and `parent`, while
+      // older ones (and some payloads) still carry the top-level fields. Fields like `price`,
+      // `subscription` and `quantity_decimal` are not in the SDK types, so read them loosely.
+      const raw = invoiceItem as unknown as Record<string, unknown>
+      const subscriptionDetails = invoiceItem.parent?.subscription_details
+
+      return {
+        ...raw,
+        customer: toId(invoiceItem.customer),
+        invoice: toId(invoiceItem.invoice),
+        test_clock: toId(invoiceItem.test_clock),
+        price: toId(raw.price) ?? toId(invoiceItem.pricing?.price_details?.price),
+        subscription: toId(raw.subscription) ?? toId(subscriptionDetails?.subscription),
+        subscription_item:
+          toId(raw.subscription_item) ?? toId(subscriptionDetails?.subscription_item),
+      }
+    })
+
+    if (backfillRelatedEntities ?? this.config.backfillRelatedEntities) {
+      await Promise.all([
+        this.backfillCustomers(getUniqueIds(rows, 'customer')),
+        this.backfillSubscriptions(getUniqueIds(rows, 'subscription')),
+        this.backfillPrices(getUniqueIds(rows, 'price')),
+      ])
+      // Invoices backfill their own customer and subscription, so run them after those exist
+      await this.backfillInvoices(getUniqueIds(rows, 'invoice'))
+    }
+
+    await this.postgresClient.upsertManyWithTimestampProtection(
+      rows,
+      'invoice_items',
+      invoiceItemSchema,
+      syncTimestamp
+    )
+
+    return invoiceItems
+  }
+
+  async deleteInvoiceItem(id: string): Promise<boolean> {
+    return this.postgresClient.delete('invoice_items', id)
   }
 
   backfillPrices = async (priceIds: string[]) => {

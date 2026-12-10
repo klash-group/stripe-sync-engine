@@ -48,6 +48,11 @@ describe('POST /webhooks', () => {
       return 'checkout_session'
     }
 
+    // custom handling for invoiceitem (stored in invoice_items)
+    if (entityType === 'invoiceitem') {
+      return 'invoice_item'
+    }
+
     if (entityType.includes('.')) {
       // Handle cases where entityType has a prefix (e.g., "radar.early_fraud_warning")
       return entityType.split('.').pop() || entityType
@@ -126,6 +131,7 @@ describe('POST /webhooks', () => {
     'refund_updated.json',
     'checkout_session_completed.json',
     'invoice_payment_paid.json',
+    'invoiceitem_created.json',
   ])('event %s is upserted', async (jsonFile) => {
     const eventBody = await import(`./stripe/${jsonFile}`).then(({ default: myData }) => myData)
     // Update the event body created timestamp to be the current time
@@ -173,6 +179,7 @@ describe('POST /webhooks', () => {
     'price_deleted.json',
     'invoice_deleted.json',
     'plan_deleted.json',
+    'invoiceitem_deleted.json',
     'refund_created.json',
     'refund_failed.json',
     'refund_updated.json',

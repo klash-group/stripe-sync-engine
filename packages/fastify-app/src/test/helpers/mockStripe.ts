@@ -277,6 +277,14 @@ export const mockStripe = {
       },
     })),
   },
+  invoiceItems: {
+    retrieve: vitest.fn((id) =>
+      import('../stripe/invoiceitem_created.json').then(({ default: event }) => ({
+        ...event.data.object,
+        id,
+      }))
+    ),
+  },
   invoicePayments: {
     retrieve: vitest.fn((id) =>
       Promise.resolve({

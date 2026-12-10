@@ -107,6 +107,8 @@ To deploy the sync-engine to a Supabase Edge Function, follow this [guide](./doc
 - [x] `invoice.will_be_due` 🟢
 - [x] `invoice.voided` 🟢
 - [x] `invoice_payment.paid` 🟢
+- [x] `invoiceitem.created` 🟢
+- [x] `invoiceitem.deleted` 🟢
 - [ ] `issuing_authorization.request`
 - [ ] `issuing_card.created`
 - [ ] `issuing_cardholder.created`

@@ -9,6 +9,7 @@ export type RevalidateEntity =
   | 'coupon'
   | 'dispute'
   | 'invoice'
+  | 'invoiceitem'
   | 'payment_intent'
   | 'payment_method'
   | 'plan'
@@ -71,6 +72,7 @@ export type SyncObject =
   | 'customer'
   | 'customer_with_entitlements'
   | 'invoice'
+  | 'invoice_item'
   | 'price'
   | 'product'
   | 'coupon'
@@ -100,6 +102,7 @@ export interface SyncBackfill {
   subscriptions?: Sync
   subscriptionSchedules?: Sync
   invoices?: Sync
+  invoiceItems?: Sync
   setupIntents?: Sync
   paymentIntents?: Sync
   paymentMethods?: Sync
